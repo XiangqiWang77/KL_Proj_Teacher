@@ -1,4 +1,4 @@
-"""Prompt roles from Appendix A.4."""
+"""Separate the training-only system instruction from ordinary and evaluation prompts."""
 
 PRIVILEGED = (
     "Private reasoning-method instruction for the teacher: decompose the problem into "

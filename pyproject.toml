@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kl-projected-teacher"
+name = "kpt-distillation"
 version = "0.1.0"
-description = "KL-projected teachers for on-policy self-distillation"
+description = "On-policy self-distillation with a response-level KL constraint"
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.7,<2.10",

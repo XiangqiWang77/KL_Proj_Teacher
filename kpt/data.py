@@ -1,4 +1,4 @@
-"""Deterministic, answer-free streams from local DeepMath JSONL (Appendix A.1)."""
+"""Deterministic, answer-free streams from local DeepMath JSONL."""
 
 import argparse
 import json

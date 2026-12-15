@@ -1,6 +1,8 @@
-# KL-Projected Teacher
+# On-policy self-distillation
 
-PyTorch implementation of **A KL-Projected Teacher Can Be Better for On-Policy Self-Distillation**.
+This PyTorch package trains a language model on its own sampled responses.
+It supports response-level KL projection (KPT), ordinary on-policy self-distillation
+(OPSD), and token-wise, fixed and scheduled interpolation controls.
 
 ## Training objective
 
@@ -55,7 +57,7 @@ Shorter runs consume prefixes of the same stream. Use a fresh output directory.
 
 ## Run a matched pair
 
-The paper specifies per-token clipping but omits the cap and batch size. Set
+Set
 `TOKEN_KL_CAP` (positive, in nats) and `BATCH_SIZE` (problems per optimizer step)
 to the same values for both runs. Set `REVISION` to a model commit to pin both
 weights and tokenizer. The example uses Bash.
@@ -81,11 +83,11 @@ temporary probability buffers.
 | Reasoning radius | 0.004 nats per token |
 | Preference runs | 1,000 steps per radius from 0.001, 0.004, 0.016, 0.040 and a matched OPSD run |
 
-Implementation defaults for unspecified settings are `--modules q_proj k_proj v_proj o_proj`,
+The default settings are `--modules q_proj k_proj v_proj o_proj`,
 `--weight-decay 0.01`, training `--max-new-tokens 10240` and `--seed 0`. The Qwen3-8B
 reasoning run spans 3,413 optimizer updates across 64 episodes. Use `--save-steps`
 with the cumulative step indices for episodes 16, 32 and 48 from your run schedule.
-The final adapter is always saved. The paper gives no exact intermediate boundaries.
+The final adapter is always saved.
 
 For the coefficient controls, use `--method tokenwise`, `--method fixed --alpha A` or
 `--method linear --alpha A --alpha-end B`. Supply the calibrated coefficient or
@@ -107,14 +109,14 @@ Omit `--adapter` for the base model. Evaluation prints JSON to standard output.
 - **Preference** uses `--task preference` with `prompt` or chat `messages`, plus
   `preferred` and `rejected` response strings. Each recorded response is teacher-forced
   without appending EOS. The evaluator computes the mean difference in per-token log
-  probabilities and its sample standard error (Eqs. 10–11).
+  probabilities and its sample standard error.
 - **SATQuest** uses `--task satquest` with `dimacs`, `problem_type` (`SATSP` or `SATDP`)
-  and optional `format` (default `math`). Greedy decoding and the
-  [SATQuest verifier](https://github.com/sdpkjc/SATQuest) check binary assignments or decisions.
+  and optional `format` (default `math`). The evaluator decodes greedily and uses the
+  SATQuest verifier to check binary assignments or decisions.
 - **LogicSkills and LiveCodeBench** use `--task logic` (greedy) or `--task code`
   with `--verifier package.module:function`. Provide the benchmark's own `messages`
   or `prompt` and a trusted wrapper accepting `(row, completion)`. Return a boolean,
-  including false for malformed output. Use the external [LogicSkills](https://github.com/brianrabern/LogicSkills)
+  including false for malformed output. Use the external LogicSkills
   formal checker or the isolated LiveCodeBench execution harness. This package never
   executes generated programs itself.
 
@@ -130,8 +132,7 @@ kpt-audit --model Qwen/Qwen3-8B --revision "$REVISION" --data data/split/dev.jso
 ```
 
 The sweep pools token KL by variant and selects the largest candidate below every
-variant's raw KL. The exact paraphrases and aggregation details are configurable
-inputs or implementation choices. Run separately with `--posthoc` on JSONL containing
+variant's raw KL. Run separately with `--posthoc` on JSONL containing
 `problem` and `response` for reference-token gains. This mode skips selection.
 [Audit utilities](kpt/audit.py) also compute policy KL, entropy retention and cosine
 distance for paired style embeddings, including the trailing eight-episode average.

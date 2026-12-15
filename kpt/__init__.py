@@ -1,1 +1,1 @@
-"""KL-projected teachers for on-policy self-distillation."""
+"""On-policy self-distillation with a response-level KL constraint."""

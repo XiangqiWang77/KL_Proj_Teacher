@@ -11,7 +11,7 @@ from .projection import RADIUS, log_target, project
 
 
 def mean_sem(values: Sequence[float]) -> dict:
-    """Eq. 11 uses the sample standard deviation across pairs."""
+    """Compute the mean and standard error using the sample deviation across pairs."""
     if not values:
         raise ValueError("Expected at least one pair")
     return {
@@ -23,7 +23,7 @@ def mean_sem(values: Sequence[float]) -> dict:
 
 @torch.no_grad()
 def sequence_score(logits: Tensor, ids: Tensor, chunk_size: int = 128) -> float:
-    """Length-normalized log probability of the recorded response (Eq. 10)."""
+    """Length-normalized log probability of the recorded response."""
     if logits.ndim != 2 or ids.shape != (len(logits),) or not len(ids):
         raise ValueError("Expected one next-token logit vector per response token")
     terms = []
@@ -118,7 +118,7 @@ def trailing_style(episodes: Sequence[float], window: int = 8) -> list[float]:
 
 @torch.no_grad()
 def policy_drift(current: Tensor, initial: Tensor, chunk_size: int = 128) -> dict:
-    """KL(current || initial) and entropy retention on identical prefixes (App. D.3)."""
+    """KL(current || initial) and entropy retention on identical prefixes."""
     if current.shape != initial.shape or current.ndim != 2 or not len(current):
         raise ValueError("Expected aligned nonempty logits")
     terms = []

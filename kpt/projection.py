@@ -1,4 +1,4 @@
-"""Full-vocabulary KL projection for one unpadded response (Eqs. 3, 6–7)."""
+"""Full-vocabulary KL projection for one unpadded response."""
 
 import math
 
