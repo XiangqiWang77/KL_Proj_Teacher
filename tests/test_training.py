@@ -1,0 +1,95 @@
+import copy
+
+import pytest
+import torch
+from peft import PeftModel
+
+from kpt.model import adapt, prompt_ids, score
+from kpt.prompts import PRIVILEGED, training_messages
+from kpt.train import Target, update
+
+
+def test_shift_matches_separate_next_token_forwards(model, tokenizer):
+    response = torch.tensor([4, 2, 1, 7])
+    for system in (None, PRIVILEGED):
+        prompt = prompt_ids(tokenizer, training_messages("one", system), "cpu")
+        actual = score(model, prompt, response)
+        expected = torch.stack(
+            [
+                model(torch.cat([prompt, response[:i]])[None]).logits[0, -1]
+                for i in range(len(response))
+            ]
+        )
+        torch.testing.assert_close(actual, expected, atol=2e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("method", ["kpt", "opsd"])
+def test_online_lora_and_reload(model, tokenizer, method, tmp_path):
+    base = copy.deepcopy(model)
+    policy = adapt(model)
+    policy.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    opt = torch.optim.AdamW((p for p in policy.parameters() if p.requires_grad), lr=2e-5)
+    for _ in range(2):
+        before = {k: p.clone() for k, p in policy.named_parameters() if "lora_B" in k}
+        stats = update(
+            policy,
+            tokenizer,
+            opt,
+            ["one", "two"],
+            Target(method),
+            budget=4,
+            clip_kl=1,
+            chunk_size=3,
+        )
+        assert stats["tokens"] == 8
+        assert 0 < stats["alpha"] <= 1 and stats["loss"] > 0
+        assert any(
+            not torch.equal(before[k], p) for k, p in policy.named_parameters() if k in before
+        )
+        assert all(p.grad is None for p in policy.parameters() if not p.requires_grad)
+    policy.save_pretrained(tmp_path, save_embedding_layers=False)
+    loaded = PeftModel.from_pretrained(base, tmp_path).eval()
+    ids = torch.tensor([[1, 2, 3]])
+    torch.testing.assert_close(policy(ids).logits, loaded(ids).logits)
+
+
+def test_equal_response_weights_and_shared_snapshot(monkeypatch, model, tokenizer):
+    from kpt import train
+    from kpt.projection import forward_kl
+
+    policy = adapt(model)
+    opt = torch.optim.SGD([p for p in policy.parameters() if p.requires_grad], lr=0.1)
+    samples = [torch.tensor([7]), torch.tensor([6, 2, 3, 1])]
+    expected = []
+    for text, response in zip(["one", "two"], samples):
+        x = prompt_ids(tokenizer, training_messages(text), "cpu")
+        z = prompt_ids(tokenizer, training_messages(text, PRIVILEGED), "cpu")
+        expected.append(
+            forward_kl(
+                score(policy, x, response),
+                score(policy, z, response),
+                torch.tensor(1.0),
+                clip_kl=1.0,
+            )
+        )
+    expected_loss = torch.stack(expected).mean()
+    expected_loss.backward()
+    expected_grad = [p.grad.clone() for p in policy.parameters() if p.requires_grad]
+
+    calls = []
+
+    def sample(policy, prompt, budget):
+        assert 4 not in prompt  # The synthetic tokenizer assigns ID 4 to the system role.
+        response = samples[len(calls)]
+        calls.append(prompt)
+        return response
+
+    monkeypatch.setattr(train, "generate", sample)
+    stats = update(
+        policy, tokenizer, opt, ["one", "two"], Target("opsd"), budget=4, clip_kl=1.0
+    )
+    assert len(calls) == 2
+    assert stats["loss"] == pytest.approx(expected_loss.item())
+    grads = [p.grad for p in policy.parameters() if p.requires_grad]
+    for actual, reference in zip(grads, expected_grad, strict=True):
+        torch.testing.assert_close(actual, reference)

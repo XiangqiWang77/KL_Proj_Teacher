@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kl-projected-teacher"
+version = "0.1.0"
+description = "KL-projected teachers for on-policy self-distillation"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.7,<2.10",
+    "transformers>=4.57.1,<5",
+    "peft>=0.17,<0.19",
+    "accelerate>=1.9,<2",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+sat = ["satquest==0.2.0"]
+math = ["math-verify[antlr4_13_2]>=0.7"]
+
+[project.scripts]
+kpt-audit = "kpt.sweep:main"
+kpt-train = "kpt.train:main"
+kpt-prepare = "kpt.data:main"
+kpt-eval = "kpt.evaluate:main"
+
+[tool.setuptools]
+packages = ["kpt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 96
