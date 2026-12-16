@@ -4,6 +4,7 @@ import argparse
 import gc
 import json
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,7 +27,7 @@ from .model import (
 )
 from .projection import RADIUS, forward_kl, project
 from .prompts import student_messages, teacher_messages
-from .protocol import check_pair, digest, protocol
+from .protocol import TRAINING_RULES, check_pair, digest, protocol
 
 
 @dataclass(frozen=True)
@@ -37,7 +38,7 @@ class Target:
     end: float | None = None
 
     def __post_init__(self):
-        if self.method not in {"kpt", "opsd", "tokenwise", "fixed", "linear"}:
+        if self.method not in TRAINING_RULES:
             raise ValueError("Unknown method")
         if self.radius < 0 or not math.isfinite(self.radius):
             raise ValueError("Radius must be finite and nonnegative")
@@ -87,6 +88,7 @@ def update(
     """One optimizer update. Weights stay fixed until all B responses contribute."""
     if not examples:
         raise ValueError("Expected a nonempty batch")
+    rule = TRAINING_RULES[target.method]
     optimizer.zero_grad(set_to_none=True)
     total_loss = torch.zeros((), device=model.device)
     alpha_sum = torch.zeros_like(total_loss)
@@ -110,7 +112,11 @@ def update(
                 "stop": stop_reason(model, response, budget),
             }
         )
-        with torch.no_grad():
+        # adapt() freezes the backbone and initializes bias-free LoRA to a no-op.
+        # Disabling it recovers the initial policy even after many optimizer steps.
+        model.eval()
+        teacher = model.disable_adapter() if rule["teacher"] == "initial" else nullcontext()
+        with torch.no_grad(), teacher:
             proposal = score(model, privileged, response)
         # These backbones have zero dropout. Training mode enables activation checkpointing.
         model.train()
@@ -121,6 +127,7 @@ def update(
             proposal,
             alpha,
             clip_kl=clip_kl,
+            clip_scope=rule["clip_scope"],
             chunk_size=chunk_size,
             diagnostics=rollouts[-1],
         )
@@ -157,14 +164,17 @@ def main() -> None:
     parser.add_argument("--steps", type=int, required=True, help="Number of optimizer updates")
     parser.add_argument("--batch-size", type=int, required=True, help="Responses per update")
     parser.add_argument(
-        "--clip-kl", type=float, required=True, help="Per-token forward KL cap, nats"
+        "--clip-kl",
+        type=float,
+        required=True,
+        help="Forward KL cap in nats per vocabulary entry for OPSD, per position otherwise",
     )
     parser.add_argument(
         "--save-steps", nargs="+", type=int, default=[], help="Additional checkpoint steps"
     )
     parser.add_argument(
         "--method",
-        choices=["matched", "kpt", "opsd", "tokenwise", "fixed", "linear"],
+        choices=["matched", *TRAINING_RULES],
         default="kpt",
     )
     parser.add_argument("--radius", type=float, default=RADIUS)

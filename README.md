@@ -1,6 +1,6 @@
 # On-policy self-distillation
 
-This PyTorch package implements response-level KL projection (KPT), raw OPSD and
+This PyTorch package implements response-level KL projection (KPT), the OPSD baseline and
 coefficient controls. The current model generates one response per problem. Only the
 teacher sees the worked solution. The student has no access to it during generation,
 scoring or evaluation.
@@ -27,9 +27,38 @@ $$
 
 [Projection](kpt/projection.py) uses the raw proposal when feasible. Otherwise it keeps
 the feasible endpoint after six bisections. One coefficient covers the whole response,
-including when processing it in chunks. [Training](kpt/train.py) clips each token's
-forward KL, averages over tokens within a response, then averages over problems.
-OPSD uses the same loss with $\alpha=1$. The optimizer steps once per batch.
+including when processing it in chunks. [Training](kpt/train.py) averages over
+positions within each response, then over problems, with one optimizer step per batch.
+
+### Teacher and clipping rules
+
+| Method | Privileged scoring policy | Where the cap applies |
+| --- | --- | --- |
+| OPSD | Initial policy, with student LoRA disabled | Each vocabulary contribution |
+| KPT and coefficient controls | Current policy, with LoRA enabled | Sum over the vocabulary at each position |
+
+OPSD uses $\alpha=1$ and follows the [OPSD paper](https://arxiv.org/pdf/2601.18734)
+for pointwise clipping (p. 5) and the fixed teacher (p. 6). The frozen backbone and
+zero-initialized LoRA update give identical predictions at initialization. Disabling
+the adapter only during privileged scoring restores that policy after every update.
+The current student still generates the rollout and scores its own prefix.
+
+For $d_{t,v}=q_t(v)(\log q_t(v)-\log p_t(v))$, the OPSD loss is
+
+$$
+\frac{1}{T}\sum_{t=1}^T\sum_{v\in V}\min(d_{t,v},\tau).
+$$
+
+Only the upper tail is clipped. Negative contributions remain, so a clipped loss
+can be negative. The logged `target_kl` always measures the original uncapped KL.
+KPT continues to use $\min(\sum_v d_{t,v},\tau)$ at each position. Its projection
+constraint also uses uncapped KL.
+
+**Earlier runs.** The previous OPSD implementation used the current teacher and
+position-level clipping. Use `--method fixed --alpha 1` to reproduce that control.
+Rerun OPSD to obtain corrected results. Existing checkpoints retain their original
+training objective. Paired runs share the local prompts, budgets and optimizer
+settings, which can differ from the original OPSD experiments.
 
 ## Install and test
 
@@ -71,28 +100,33 @@ of the same ordered stream. Use a fresh output directory for each run.
 
 ## Train and check a matched pair
 
-Choose the same positive token KL cap (nats) and batch size (problems per update)
-for both runs. Pin the model and tokenizer to an immutable revision. The Bash example
-uses 10,240 new tokens as a shared **training choice**. The training cap, batch size
-and pointwise KL clipping threshold are configurable. The held-out math budget is
+Choose a positive clipping threshold in nats and a batch size in problems per update.
+Both methods use the same numeric threshold with the scopes listed above.
+Pin the model and tokenizer to an immutable revision. The Bash example uses
+10,240 new tokens as a shared **training choice**. The training cap, batch size
+and KL clipping threshold are configurable. The held-out math budget is
 specified separately.
 
 ```bash
 kpt-train --method matched --model Qwen/Qwen3-8B --revision "$REVISION" \
   --train data/split/train.jsonl --output runs/pair --steps 3413 \
-  --batch-size "$BATCH_SIZE" --clip-kl "$TOKEN_KL_CAP" \
+  --batch-size "$BATCH_SIZE" --clip-kl "$KL_CAP" \
   --max-new-tokens 10240 --radius 0.004 --seed 0
 kpt-check-pair runs/pair/kpt runs/pair/opsd
 ```
 
 The paired command runs both methods sequentially from fresh initializations and
-resets the rollout seed by position in the stream. Only target construction changes.
+resets the rollout seed by position in the stream. The teacher, projection and
+clipping rules vary by method.
 Use `--method kpt` or `--method opsd` for separate jobs with the same arguments.
-Each run writes `config.json` and `rollouts.jsonl` locally. The checker compares the
-ordered problem–solution digest, prompt and model configuration, generation settings,
-adapter and optimizer options. It verifies each response's step, index, requested cap,
-actual length and stopping reason. A natural EOS at the cap is counted separately
-from length truncation. A context overflow raises an error without shortening the cap.
+Each run writes `config.json` and `rollouts.jsonl` locally. The configuration stores
+the method and the full `training_rules` mapping. The checker reports the selected
+rule, labels older pairs `legacy_unversioned` and rejects mixed-version pairs.
+It compares the ordered problem–solution digest, prompt and model configuration,
+generation settings, adapter and optimizer options. It verifies each response's
+step, index, requested cap, actual length and stopping reason. A natural EOS at the
+cap is counted separately from length truncation. A context overflow raises an error
+without shortening the cap.
 
 The single-device trainer also accepts `Qwen/Qwen3-1.7B`, `openai/gpt-oss-20b` or
 local model directories. MXFP4 weights are dequantized. Budget memory for the model,
@@ -106,7 +140,7 @@ probability buffers.
 | Precision | BF16 |
 | Training temperature, top-p, top-k | 0.6, 0.95, 20 |
 | Reasoning radius | 0.004 nats per token |
-| Preference comparison | 1,000 updates per radius (0.001, 0.004, 0.016, 0.040) plus raw OPSD |
+| Preference comparison | 1,000 updates per radius (0.001, 0.004, 0.016, 0.040) plus OPSD |
 
 Other defaults include `--modules q_proj k_proj v_proj o_proj`, `--weight-decay 0.01`
 and training `--seed 0`. For the 64-episode Qwen3-8B run, specify 3,413 optimizer

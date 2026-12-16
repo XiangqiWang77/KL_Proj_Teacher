@@ -8,7 +8,7 @@ from kpt.audit import paired_margins
 from kpt.data import Example, prepare, training_stream
 from kpt.model import SAMPLING, adapt, generate, prompt_ids
 from kpt.prompts import student_messages, teacher_messages
-from kpt.protocol import check_pair
+from kpt.protocol import TRAINING_RULES, check_pair
 
 
 def test_reference_precedence_and_isolation(tmp_path):
@@ -61,6 +61,18 @@ def test_actual_inputs_per_problem(model, tokenizer, monkeypatch, method):
         assert tokenizer.convert_tokens_to_ids(e.reference_solution) in z
 
 
+def test_cannot_mix_legacy_and_corrected_training(tmp_path):
+    for method in ("kpt", "opsd"):
+        folder = tmp_path / method
+        folder.mkdir()
+        config = {"method": method, "steps": 1, "batch_size": 1, "max_new_tokens": 4}
+        if method == "opsd":
+            config["training_rules"] = TRAINING_RULES
+        (folder / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="training_rules"):
+        check_pair(tmp_path / "kpt", tmp_path / "opsd")
+
+
 def test_budget_verifier_fails_closed(tmp_path):
     dirs = [tmp_path / method for method in ["opsd", "kpt"]]
     for d in dirs:
@@ -73,7 +85,9 @@ def test_budget_verifier_fails_closed(tmp_path):
                 {"step": 1, "index": 0, "max_new_tokens": 10240, "length": 4096, "stop": "eos"}
             )
         )
-    assert check_pair(*dirs)["opsd"]["length_stops"] == 0
+    report = check_pair(*dirs)
+    assert report["opsd"]["length_stops"] == 0
+    assert report["opsd"]["training_rule"] == "legacy_unversioned"
     log = dirs[0] / "rollouts.jsonl"
     log.write_text(log.read_text().replace("eos", "length"))
     with pytest.raises(ValueError, match="unexplained stop"):

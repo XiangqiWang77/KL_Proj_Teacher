@@ -1,6 +1,7 @@
 """Full-vocabulary KL projection for one unpadded response."""
 
 import math
+from typing import Literal
 
 import torch
 from torch import Tensor
@@ -34,8 +35,8 @@ def log_target(student: Tensor, proposal: Tensor, alpha: Tensor) -> Tensor:
     return torch.lerp(p, q, alpha.to(p).reshape(-1, 1)).log_softmax(-1)
 
 
-def _kl(log_q: Tensor, log_p: Tensor) -> Tensor:
-    return (log_q.exp() * (log_q - log_p)).sum(dim=-1)
+def _kl_terms(log_q: Tensor, log_p: Tensor) -> Tensor:
+    return log_q.exp() * (log_q - log_p)
 
 
 @torch.no_grad()
@@ -60,7 +61,7 @@ def project(
             sl = slice(start, start + chunk_size)
             x, y = student[sl], proposal[sl]
             log_q = log_target(x, y, a[sl] if tokenwise else a)
-            terms.append(_kl(log_q, _precision(x).log_softmax(-1)))
+            terms.append(_kl_terms(log_q, _precision(x).log_softmax(-1)).sum(-1))
         values = torch.cat(terms)
         return values if tokenwise else values.mean()
 
@@ -83,36 +84,51 @@ def project(
     return lo
 
 
-def _pointwise(student: Tensor, proposal: Tensor, alpha: Tensor) -> Tensor:
+def _pointwise(
+    student: Tensor, proposal: Tensor, alpha: Tensor, vocab_cap: float | None
+) -> tuple[Tensor, Tensor]:
     target = log_target(student, proposal, alpha)
-    return _kl(target, _precision(student).log_softmax(-1))
+    terms = _kl_terms(target, _precision(student).log_softmax(-1))
+    raw = terms.sum(dim=-1)
+    # OPSD caps each signed contribution from above, before summing over v.
+    loss = raw if vocab_cap is None else terms.clamp_max(vocab_cap).sum(dim=-1)
+    return loss, raw.detach()
 
 
-def token_kl(
+def _token_losses(
     student: Tensor,
     proposal: Tensor,
     alpha: Tensor,
     *,
-    chunk_size: int = 128,
-) -> Tensor:
-    """Full-vocabulary KL per response position. Only the ordinary student receives gradients."""
+    chunk_size: int,
+    vocab_cap: float | None,
+) -> tuple[Tensor, Tensor]:
+    """Return training losses and detached, uncapped KL per position."""
     _check(student, proposal, chunk_size)
     if alpha.shape not in ((), (len(student),)) or not ((alpha >= 0) & (alpha <= 1)).all():
         raise ValueError("Expected a scalar or one coefficient per position in [0, 1]")
-    losses = []
+    losses, raw = [], []
     # A single split joins gradients once, avoiding a full [T,V] scatter per slice.
     chunks = student.split(chunk_size)
     weights = alpha.detach().split(chunk_size) if alpha.ndim else [alpha.detach()] * len(chunks)
     for args in zip(chunks, proposal.detach().split(chunk_size), weights):
         if torch.is_grad_enabled() and student.requires_grad:
             # Rematerialize only the chunk's probability buffers during backward.
-            values = checkpoint(
-                _pointwise, *args, use_reentrant=False, preserve_rng_state=False
+            values, uncapped = checkpoint(
+                _pointwise, *args, vocab_cap, use_reentrant=False, preserve_rng_state=False
             )
         else:
-            values = _pointwise(*args)
+            values, uncapped = _pointwise(*args, vocab_cap)
         losses.append(values)
-    return torch.cat(losses)
+        raw.append(uncapped)
+    return torch.cat(losses), torch.cat(raw)
+
+
+def token_kl(
+    student: Tensor, proposal: Tensor, alpha: Tensor, *, chunk_size: int = 128
+) -> Tensor:
+    """Unclipped forward KL per response position, with a detached target."""
+    return _token_losses(student, proposal, alpha, chunk_size=chunk_size, vocab_cap=None)[0]
 
 
 def forward_kl(
@@ -121,14 +137,25 @@ def forward_kl(
     alpha: Tensor,
     *,
     clip_kl: float | None = None,
+    clip_scope: Literal["vocabulary", "position"] = "vocabulary",
     chunk_size: int = 128,
     diagnostics: dict | None = None,
 ) -> Tensor:
-    """Log achieved target KL before the pointwise cap, and fit the capped loss."""
+    """OPSD uses a vocabulary cap. KPT explicitly requests a position cap."""
     if clip_kl is not None and (clip_kl <= 0 or not math.isfinite(clip_kl)):
         raise ValueError("clip_kl must be finite and positive")
-    values = token_kl(student, proposal, alpha, chunk_size=chunk_size)
+    if clip_scope not in {"vocabulary", "position"}:
+        raise ValueError("clip_scope must be vocabulary or position")
+    values, raw = _token_losses(
+        student,
+        proposal,
+        alpha,
+        chunk_size=chunk_size,
+        vocab_cap=clip_kl if clip_scope == "vocabulary" else None,
+    )
     if diagnostics is not None:
-        diagnostics["target_kl"] = values.detach().mean().item()
+        diagnostics["target_kl"] = raw.mean().item()
         diagnostics["alpha"] = alpha.detach().mean().item()
-    return (values if clip_kl is None else values.clamp_max(clip_kl)).mean()
+    if clip_scope == "position" and clip_kl is not None:
+        values = values.clamp_max(clip_kl)
+    return values.mean()

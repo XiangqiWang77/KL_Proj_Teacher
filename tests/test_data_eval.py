@@ -179,6 +179,8 @@ def test_cli_round_trip(tmp_path, monkeypatch, capsys, model, tokenizer):
     assert audit["max_new_tokens"] == 3 and audit["opsd"]["responses"] == 4
     assert audit["kpt"]["responses"] == 4
     assert audit["opsd"]["token_mean_alpha"] == 1
+    assert audit["opsd"]["training_rule"] == {"teacher": "initial", "clip_scope": "vocabulary"}
+    assert audit["kpt"]["training_rule"] == {"teacher": "current", "clip_scope": "position"}
     assert audit["kpt"]["mean_response_kl"] <= 0.004
     assert len(episode_metrics(run / "kpt", [1, 2])) == 2
     run = run / "kpt"

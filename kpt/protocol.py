@@ -11,6 +11,16 @@ from .data import problem, rows
 from .model import SAMPLING
 from .prompts import student_messages, teacher_messages
 
+# Store the whole mapping in each run, so paired protocol hashes still match
+# while old and corrected OPSD experiments have different fingerprints.
+TRAINING_RULES = {
+    "opsd": {"teacher": "initial", "clip_scope": "vocabulary"},
+    **{
+        method: {"teacher": "current", "clip_scope": "position"}
+        for method in ("kpt", "tokenwise", "fixed", "linear")
+    },
+}
+
 
 def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -32,6 +42,7 @@ def protocol(args, stream, model, tokenizer):
         "eos": model.generation_config.eos_token_id,
         "sampling": dict(SAMPLING, do_sample=True),
         "loss": "detached_forward_kl_full_vocabulary",
+        "training_rules": TRAINING_RULES,
     }
 
 
@@ -70,6 +81,7 @@ def check_pair(first: Path, second: Path) -> dict:
         if count != a["steps"] * batch:
             raise ValueError(f"{method} has incomplete rollout logs")
         report[method] = {
+            "training_rule": a.get("training_rules", {}).get(method, "legacy_unversioned"),
             "responses": count,
             "max_length": peak,
             "mean_length": total / count,

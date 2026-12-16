@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from kpt.projection import forward_kl, log_target, project
+from kpt.projection import forward_kl, log_target, project, token_kl
 from kpt.train import Target
 
 
@@ -53,14 +53,45 @@ def test_forward_kl_detaches_both_target_views():
     torch.testing.assert_close(loss, (q * (q.log() - x.log_softmax(-1))).sum() / len(x))
 
 
-def test_loss_clips_before_averaging():
+def test_position_cap_retains_kpt_behavior():
     x = torch.zeros(2, 2, requires_grad=True)
     z = torch.tensor([[5.0, -5.0], [0.0, 0.1]])
-    raw = forward_kl(x, z, torch.tensor(1.0), clip_kl=0.1)
+    raw = forward_kl(x, z, torch.tensor(1.0), clip_kl=0.1, clip_scope="position")
     raw.backward()
     assert 0.05 < raw.item() < 0.1
     assert torch.equal(x.grad[0], torch.zeros(2))
     assert x.grad[1].abs().sum() > 0
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 128])
+def test_opsd_caps_signed_entries_and_preserves_remaining_gradients(chunk_size):
+    x = torch.tensor([[0.2, 0.3, 0.5], [0.45, 0.45, 0.1], [0.3, 0.4, 0.3]], dtype=torch.double)
+    q = torch.tensor([[0.7, 0.2, 0.1], [0.1, 0.3, 0.6], [0.3, 0.35, 0.35]], dtype=torch.double)
+    student = x.log().requires_grad_()
+    teacher = q.log().requires_grad_()
+    alpha = torch.tensor(1.0, requires_grad=True)
+    cap = 0.1
+    info = {}
+    loss = forward_kl(
+        student, teacher, alpha, clip_kl=cap, diagnostics=info, chunk_size=chunk_size
+    )
+    terms = q * (q.log() - x.log())
+    assert terms[0].sum() > cap and (terms[0] < 0).any()
+    reference = torch.minimum(terms, torch.full_like(terms, cap)).sum(-1)
+    assert reference[0] < 0  # only the upper tail is clipped
+    torch.testing.assert_close(loss, reference.mean())
+    torch.testing.assert_close(token_kl(student, teacher, alpha), terms.sum(-1))
+    assert info["target_kl"] == pytest.approx(terms.sum(-1).mean().item())
+    loss.backward()
+    # Differentiate through the full log-softmax, retaining just uncapped weights.
+    remaining = q * (terms < cap)
+    expected = (x * remaining.sum(-1, keepdim=True) - remaining) / len(x)
+    torch.testing.assert_close(student.grad, expected)
+    assert student.grad[0].abs().sum() > 0
+    assert teacher.grad is None and alpha.grad is None
+    with torch.no_grad():
+        direct = forward_kl(student, teacher, alpha, clip_kl=cap, chunk_size=chunk_size)
+        torch.testing.assert_close(direct, loss)
 
 
 def test_controls():

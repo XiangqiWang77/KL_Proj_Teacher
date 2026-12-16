@@ -12,6 +12,52 @@ from kpt.train import Target, update
 EXAMPLES = [Example("one", "first 7"), Example("two", "second 8")]
 
 
+@pytest.mark.parametrize("method", ["opsd", "kpt"])
+def test_teacher_policy_across_updates(monkeypatch, model, tokenizer, method):
+    from kpt import train
+
+    policy = adapt(model)
+    params = [p for p in policy.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(params, lr=0.02)
+    sample = torch.tensor([6, 2, 3, 1])
+    # Hold the sampled prefix fixed to isolate changes in the scoring weights.
+    monkeypatch.setattr(train, "generate", lambda *args: sample)
+    views = []
+
+    def capture(policy, prompt, response):
+        logits = score(policy, prompt, response)
+        views.append(logits.detach().clone())
+        return logits
+
+    monkeypatch.setattr(train, "score", capture)
+    cap = 1e-4
+    for step in range(2):
+        # Start with a loose cap so both methods take a nonzero first step.
+        stats = update(
+            policy,
+            tokenizer,
+            opt,
+            EXAMPLES[:1],
+            Target(method),
+            budget=4,
+            clip_kl=1.0 if step == 0 else cap,
+            chunk_size=2,
+        )
+    t0, s0, t1, s1 = views
+    assert not torch.allclose(s0, s1)
+    assert all(p.requires_grad for p in params)
+    if method == "opsd":
+        torch.testing.assert_close(t0, t1, rtol=0, atol=0)
+        log_q = t0.log_softmax(-1)
+        terms = log_q.exp() * (log_q - s1.log_softmax(-1))
+        assert (terms.sum(-1) > cap).any()
+        expected = terms.clamp_max(cap).sum(-1).mean()
+        assert stats["loss"] == pytest.approx(expected.item(), abs=1e-7)
+    else:
+        assert not torch.allclose(t0, t1)
+        assert stats["loss"] <= cap + 1e-7
+
+
 def test_shift_matches_separate_next_token_forwards(model, tokenizer):
     response = torch.tensor([4, 2, 1, 7])
     for messages in (student_messages("one"), teacher_messages("one", "solution 7")):
