@@ -12,12 +12,12 @@ from transformers import set_seed
 from .audit import measure, prompt_variance, retention, select_radius
 from .data import rows, training_stream
 from .model import generate, load_model, model_arguments, prompt_ids, score
-from .prompts import PRIVILEGED, training_messages
+from .prompts import TEACHER_INSTRUCTION, student_messages, teacher_messages
 
 
 @torch.no_grad()
 def sweep(model, tokenizer, examples, instructions, radii, budget, *, posthoc=False):
-    """First pass samples answer-free dev responses. Post-hoc mode scores gold responses."""
+    """Use ordinary rollouts for selection. Score supplied response tokens separately."""
     if len(set(instructions)) != len(instructions) or len(instructions) < 2:
         raise ValueError("Supply distinct scoring instructions, including at least one variant")
     if not radii or len(set(radii)) != len(radii):
@@ -26,8 +26,11 @@ def sweep(model, tokenizer, examples, instructions, radii, budget, *, posthoc=Fa
     measurements = defaultdict(list)
     variance = defaultdict(list)
     for row in examples:
+        if not posthoc and row.keys() != {"problem", "reference_solution"}:
+            raise ValueError("Selection requires only problem and reference_solution")
         text = row["problem"]
-        prompt = prompt_ids(tokenizer, training_messages(text), model.device)
+        reference = row["reference_solution"]
+        prompt = prompt_ids(tokenizer, student_messages(text), model.device)
         if posthoc:
             response = (
                 tokenizer(row["response"], add_special_tokens=False, return_tensors="pt")
@@ -35,13 +38,13 @@ def sweep(model, tokenizer, examples, instructions, radii, budget, *, posthoc=Fa
                 .to(model.device)
             )
         else:
-            if row.keys() != {"problem"}:
-                raise ValueError("Radius selection accepts only problem text")
             response = generate(model, prompt, budget)
         p = score(model, prompt, response)
         for i, instruction in enumerate(instructions):
             privileged = prompt_ids(
-                tokenizer, training_messages(text, instruction), model.device
+                tokenizer,
+                teacher_messages(text, reference, instruction=instruction),
+                model.device,
             )
             q = score(model, privileged, response)
             for radius in radii:
@@ -78,7 +81,7 @@ def main():
         "--variants",
         type=Path,
         required=True,
-        help="JSON list of additional answer-free instruction strings",
+        help="JSON list of alternative teacher instructions following the same solution",
     )
     parser.add_argument(
         "--radii", nargs="+", type=float, default=[0.001, 0.002, 0.004, 0.008, 0.016, 0.04]
@@ -100,12 +103,12 @@ def main():
     if args.posthoc:
         examples = rows(args.data)
     else:
-        examples = ({"problem": s} for s in training_stream(args.data))
+        examples = (vars(example) for example in training_stream(args.data))
     result = sweep(
         model,
         tokenizer,
         examples,
-        [PRIVILEGED, *variants],
+        [TEACHER_INSTRUCTION, *variants],
         args.radii,
         args.max_new_tokens,
         posthoc=args.posthoc,

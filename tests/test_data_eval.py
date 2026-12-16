@@ -17,11 +17,14 @@ from kpt.audit import (
     style_distance,
     trailing_style,
 )
-from kpt.prompts import PRIVILEGED, math_messages, training_messages
+from kpt.prompts import TEACHER_INSTRUCTION, math_messages, student_messages, teacher_messages
 
 
 def test_data_filters_before_splitting(tmp_path):
-    valid = [{"problem": f"task {i}", "difficulty": 7, "answer": "5"} for i in range(20)]
+    valid = [
+        {"problem": f"task {i}", "difficulty": 7, "answer": "5", "solution": f"reasoning {i}"}
+        for i in range(20)
+    ]
     extra = [
         {"question": "task   1", "level": 8, "final_answer": 5},
         {"question": "low", "difficulty": 6.9},
@@ -40,7 +43,11 @@ def test_data_filters_before_splitting(tmp_path):
     a, b = data.prepare(valid + extra, held, 123)
     assert (a, b) == data.prepare(valid + extra, held, 123)
     assert len(a) == 19 and len(b) == 1
-    assert a == [f"task {i}" for i in range(20) if f"task {i}" not in b]
+    assert a == [
+        data.Example(f"task {i}", f"reasoning {i}")
+        for i in range(20)
+        if f"task {i}" != b[0].problem
+    ]
     p = tmp_path / "queries.jsonl"
     p.write_text(json.dumps(valid[0]))
     with pytest.raises(ValueError, match="only"):
@@ -48,16 +55,26 @@ def test_data_filters_before_splitting(tmp_path):
 
 
 def test_roles_and_boxed_verification():
-    student = training_messages("one")
-    teacher = training_messages("one", PRIVILEGED)
-    assert teacher[1:] == student
+    student = student_messages("one")
+    teacher = teacher_messages("one", "private solution")
+    assert len(teacher) == 1 and "private solution" not in student[0]["content"]
     assert student == [
         {
             "role": "user",
             "content": "one\nPlease reason step by step, and put your final answer within \\boxed{}.",
         }
     ]
-    assert teacher[0]["role"] == "system"
+    assert teacher == [
+        {
+            "role": "user",
+            "content": (
+                "one\nHere is a reference solution to this problem:\n=== Reference Solution Begin ===\n"
+                "private solution\n=== Reference Solution End ===\nAfter reading the reference solution, "
+                "make sure you understand the reasoning behind each step. Do not copy or paraphrase it. "
+                "Now solve the problem on your own, reasoning step by step, and put your final answer within \\boxed{}."
+            ),
+        }
+    ]
     assert "10,240" in math_messages("one")[0]["content"]
     assert last_box(r"\boxed{2} changed to \boxed{\frac{1}{2}}") == r"\frac{1}{2}"
     assert math_correct("0.5", r"\boxed{\frac{1}{2}}")
@@ -113,7 +130,13 @@ def test_cli_round_trip(tmp_path, monkeypatch, capsys, model, tokenizer):
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     src, held = tmp_path / "src.jsonl", tmp_path / "held.jsonl"
     src.write_text(
-        "".join(json.dumps({"question": str(i), "difficulty": 10}) + "\n" for i in range(20))
+        "".join(
+            json.dumps(
+                {"question": str(i), "difficulty": 10, "r1_solution_1": "reasoning " + str(i)}
+            )
+            + "\n"
+            for i in range(20)
+        )
     )
     held.write_text(json.dumps({"problem": "one", "answer": "5"}))
     split, base, run = tmp_path / "split", tmp_path / "model", tmp_path / "run"
@@ -129,6 +152,8 @@ def test_cli_round_trip(tmp_path, monkeypatch, capsys, model, tokenizer):
         "argv",
         [
             "kpt-train",
+            "--method",
+            "matched",
             *common,
             "--train",
             str(split / "train.jsonl"),
@@ -147,6 +172,12 @@ def test_cli_round_trip(tmp_path, monkeypatch, capsys, model, tokenizer):
         ],
     )
     train.main()
+    from kpt.protocol import check_pair
+
+    audit = check_pair(run / "kpt", run / "opsd")
+    assert audit["max_new_tokens"] == 3 and audit["opsd"]["responses"] == 4
+    assert audit["kpt"]["responses"] == 4
+    run = run / "kpt"
     assert (run / "step-1" / "adapter_model.safetensors").exists()
     capsys.readouterr()
     monkeypatch.setattr(
@@ -166,7 +197,17 @@ def test_cli_round_trip(tmp_path, monkeypatch, capsys, model, tokenizer):
         ],
     )
     evaluate.main()
-    assert json.loads(capsys.readouterr().out)["questions"] == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["questions"] == 1
+    assert report["protocol"] == {
+        "task": "math",
+        "temperature": 0.0,
+        "seed": 100,
+        "samples": 1,
+        "decoding": "greedy",
+        "do_sample": False,
+        "max_new_tokens": 3,
+    }
     margin = evaluate.preference_margin(
         model, tokenizer, {"prompt": "one", "preferred": "one two", "rejected": "two"}
     )
@@ -203,13 +244,20 @@ def test_sweep_keeps_one_response_and_separates_gold(monkeypatch, model, tokeniz
         return torch.tensor([5, 6])
 
     monkeypatch.setattr(sweep, "generate", sample)
-    variants = [PRIVILEGED, "one", "two"]
-    out = sweep.sweep(model, tokenizer, [{"problem": "two"}], variants, [0.0, 0.004], 2)
+    variants = [TEACHER_INSTRUCTION, "one", "two"]
+    out = sweep.sweep(
+        model,
+        tokenizer,
+        [{"problem": "two", "reference_solution": "ref"}],
+        variants,
+        [0.0, 0.004],
+        2,
+    )
     assert len(calls) == 1
     assert "selected" in out
     assert "raw_gain" not in out["budgets"][0.0]["variants"][0]
-    gold = [{"problem": "two", "response": "one two"}]
-    with pytest.raises(ValueError, match="only problem text"):
+    gold = [{"problem": "two", "reference_solution": "ref", "response": "one two"}]
+    with pytest.raises(ValueError, match="only problem and reference_solution"):
         sweep.sweep(model, tokenizer, gold, variants, [0.004], 2)
     post = sweep.sweep(model, tokenizer, gold, variants, [0.004], 2, posthoc=True)
     assert len(calls) == 1

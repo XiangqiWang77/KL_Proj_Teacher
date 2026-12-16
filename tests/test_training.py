@@ -4,15 +4,18 @@ import pytest
 import torch
 from peft import PeftModel
 
+from kpt.data import Example
 from kpt.model import adapt, prompt_ids, score
-from kpt.prompts import PRIVILEGED, training_messages
+from kpt.prompts import student_messages, teacher_messages
 from kpt.train import Target, update
+
+EXAMPLES = [Example("one", "first 7"), Example("two", "second 8")]
 
 
 def test_shift_matches_separate_next_token_forwards(model, tokenizer):
     response = torch.tensor([4, 2, 1, 7])
-    for system in (None, PRIVILEGED):
-        prompt = prompt_ids(tokenizer, training_messages("one", system), "cpu")
+    for messages in (student_messages("one"), teacher_messages("one", "solution 7")):
+        prompt = prompt_ids(tokenizer, messages, "cpu")
         actual = score(model, prompt, response)
         expected = torch.stack(
             [
@@ -35,7 +38,7 @@ def test_online_lora_and_reload(model, tokenizer, method, tmp_path):
             policy,
             tokenizer,
             opt,
-            ["one", "two"],
+            EXAMPLES,
             Target(method),
             budget=4,
             clip_kl=1,
@@ -61,9 +64,11 @@ def test_equal_response_weights_and_shared_snapshot(monkeypatch, model, tokenize
     opt = torch.optim.SGD([p for p in policy.parameters() if p.requires_grad], lr=0.1)
     samples = [torch.tensor([7]), torch.tensor([6, 2, 3, 1])]
     expected = []
-    for text, response in zip(["one", "two"], samples):
-        x = prompt_ids(tokenizer, training_messages(text), "cpu")
-        z = prompt_ids(tokenizer, training_messages(text, PRIVILEGED), "cpu")
+    for example, response in zip(EXAMPLES, samples):
+        x = prompt_ids(tokenizer, student_messages(example.problem), "cpu")
+        z = prompt_ids(
+            tokenizer, teacher_messages(example.problem, example.reference_solution), "cpu"
+        )
         expected.append(
             forward_kl(
                 score(policy, x, response),
@@ -85,9 +90,7 @@ def test_equal_response_weights_and_shared_snapshot(monkeypatch, model, tokenize
         return response
 
     monkeypatch.setattr(train, "generate", sample)
-    stats = update(
-        policy, tokenizer, opt, ["one", "two"], Target("opsd"), budget=4, clip_kl=1.0
-    )
+    stats = update(policy, tokenizer, opt, EXAMPLES, Target("opsd"), budget=4, clip_kl=1.0)
     assert len(calls) == 2
     assert stats["loss"] == pytest.approx(expected_loss.item())
     grads = [p.grad for p in policy.parameters() if p.requires_grad]

@@ -1,18 +1,34 @@
-"""Separate the training-only system instruction from ordinary and evaluation prompts."""
+"""Only the training scorer receives a worked reference solution."""
 
-PRIVILEGED = (
-    "Private reasoning-method instruction for the teacher: decompose the problem into "
-    "explicit subgoals, track constraints and invariants, check boundary cases, and "
-    "verify the chosen route against an independent alternative when possible. "
-    "Use only the problem statement."
-)
 MATH_BUDGET = 10_240
+TEACHER_INSTRUCTION = (
+    "After reading the reference solution, make sure you understand the reasoning behind "
+    "each step. Do not copy or paraphrase it. Now solve the problem on your own, "
+    "reasoning step by step, and put your final answer within \\boxed{}."
+)
 
 
-def training_messages(problem: str, system: str | None = None) -> list[dict[str, str]]:
-    messages = [{"role": "system", "content": system}] if system else []
-    user = problem + "\nPlease reason step by step, and put your final answer within \\boxed{}."
-    return messages + [{"role": "user", "content": user}]
+def student_messages(problem: str) -> list[dict[str, str]]:
+    text = problem + "\nPlease reason step by step, and put your final answer within \\boxed{}."
+    return [{"role": "user", "content": text}]
+
+
+def teacher_messages(
+    problem: str, reference_solution: str, *, instruction: str = TEACHER_INSTRUCTION
+) -> list[dict[str, str]]:
+    if not isinstance(reference_solution, str) or not reference_solution.strip():
+        raise ValueError("The teacher requires a nonempty reference_solution")
+    if not instruction.strip():
+        raise ValueError("Missing teacher instruction")
+    text = (
+        f"{problem}\n"
+        "Here is a reference solution to this problem:\n"
+        "=== Reference Solution Begin ===\n"
+        f"{reference_solution}\n"
+        "=== Reference Solution End ===\n"
+        f"{instruction}"
+    )
+    return [{"role": "user", "content": text}]
 
 
 def math_messages(problem: str, budget: int = MATH_BUDGET) -> list[dict[str, str]]:

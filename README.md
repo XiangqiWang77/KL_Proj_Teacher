@@ -1,29 +1,35 @@
 # On-policy self-distillation
 
-This PyTorch package trains a language model on its own sampled responses.
-It supports response-level KL projection (KPT), ordinary on-policy self-distillation
-(OPSD), and token-wise, fixed and scheduled interpolation controls.
+This PyTorch package implements response-level KL projection (KPT), raw OPSD and
+coefficient controls. The current model generates one response per problem. Only the
+teacher sees the worked solution. The student has no access to it during generation,
+scoring or evaluation.
 
-## Training objective
+## What enters each model call
 
-For each problem, the current model samples one response from the ordinary chat prompt.
-The same weights score every realized prefix twice. Only the second view receives the
-answer-free system instruction in [prompts.py](kpt/prompts.py). Given the ordinary and
-privileged logits $z_t$ and $u_t$, the detached target is
+| Call | Prompt | Continuation | Gradient |
+| --- | --- | --- | --- |
+| Rollout | Problem and ordinary instruction | Sample one response | Off |
+| Teacher | Problem, delimited reference solution and independent-solution instruction | Same student prefix | Off |
+| Student | Ordinary prompt | Same student prefix | On |
+
+Both prompts are single user messages. [Their exact wording](kpt/prompts.py) is shared
+by KPT and OPSD. [Scoring](kpt/model.py) uses the original sampled token IDs. Row $t$
+predicts token $t$ from the prompt and the first $t-1$ response tokens. The solver uses
+all vocabulary logits before temperature or sampling filters.
+
+For ordinary logits $z_t$ and privileged logits $u_t$, the detached target is
 
 $$
 q_t(\alpha)=\operatorname{softmax}((1-\alpha)z_t+\alpha u_t), \qquad
 \frac{1}{T}\sum_t D_{\mathrm{KL}}(q_t(\alpha)\Vert p_t)\le\epsilon .
 $$
 
-[Projection](kpt/projection.py) accepts the raw proposal when feasible. Otherwise it
-keeps the feasible endpoint after six bisections. All positions in a response share
-one coefficient. Softmax covers the entire vocabulary. Temperature and top-k/top-p
-apply only to sampling.
-
-[Training](kpt/train.py) clips each token's forward KL, averages within each response,
-then averages over problems. The optimizer updates once per batch. The next batch uses
-fresh rollouts. The same code path trains OPSD with $\alpha=1$.
+[Projection](kpt/projection.py) uses the raw proposal when feasible. Otherwise it keeps
+the feasible endpoint after six bisections. One coefficient covers the whole response,
+including when processing it in chunks. [Training](kpt/train.py) clips each token's
+forward KL, averages over tokens within a response, then averages over problems.
+OPSD uses the same loss with $\alpha=1$. The optimizer steps once per batch.
 
 ## Install and test
 
@@ -34,105 +40,167 @@ python -m pip install -e '.[math,sat,test]'
 HF_HUB_OFFLINE=1 python -m pytest -q
 ```
 
-The tests construct tiny Qwen3 and GPT-OSS models locally. They cover projection,
-detachment, gradient scaling, causal alignment, LoRA updates, adapter reload,
-data isolation and evaluation. The training loop uses a single device.
+Tests build tiny Qwen3 and GPT-OSS models locally. They check both prompt views,
+prefix alignment, projection, gradients, generation settings, ordered training,
+adapter reload, paired configuration checks and evaluation.
 
 ## Prepare DeepMath
 
 Provide UTF-8 JSONL with `question` or `problem`, numeric `difficulty` or `level`,
-and any available `final_answer`, `answer`, `solution` or `r1_solution_*` fields.
-Each held-out math file must supply problem text.
+a worked solution and any available `final_answer` or `answer`. The preparer selects
+the first nonblank solution in this order, `reference_solution`, `solution`, then
+`r1_solution_*` in sorted order. It checks available boxed endpoints against one
+another and the final answer. A final answer by itself never supplies a teacher prompt.
 
 ```bash
 kpt-prepare data/deepmath.jsonl --held-out data/amc.jsonl data/aime24.jsonl data/aime25.jsonl \
   --seed 0 --output data/split
 ```
 
-The preparer keeps levels 7–10, normalizes Unicode and whitespace for matching,
-excludes held-out matches and drops groups with conflicting answers or boxed solution
-endpoints. It retains the first original problem text in input order and reserves a
-seeded 5% development sample. Both output streams contain only `{"problem": "..."}`.
-Shorter runs consume prefixes of the same stream. Use a fresh output directory.
+The preparer keeps levels 7–10, groups duplicates by Unicode and whitespace normalized
+text, excludes held-out matches, and drops conflicting groups and groups without a
+worked solution. It keeps the first eligible pair in input order and reserves a seeded
+5% development sample. Each output row has exactly two fields.
 
-## Run a matched pair
-
-Set
-`TOKEN_KL_CAP` (positive, in nats) and `BATCH_SIZE` (problems per optimizer step)
-to the same values for both runs. Set `REVISION` to a model commit to pin both
-weights and tokenizer. The example uses Bash.
-
-```bash
-common=(--model Qwen/Qwen3-8B --revision "$REVISION" --train data/split/train.jsonl
-        --steps 3413 --batch-size "$BATCH_SIZE" --clip-kl "$TOKEN_KL_CAP" --seed 0)
-kpt-train "${common[@]}" --method kpt --radius 0.004 --output runs/kpt
-kpt-train "${common[@]}" --method opsd --output runs/opsd
+```json
+{"problem":"...","reference_solution":"..."}
 ```
 
-For a local model directory, omit `--revision`. Other backbones are `Qwen/Qwen3-1.7B`
-and `openai/gpt-oss-20b`. MXFP4 weights are dequantized for training. Size memory for
-the model, both full-vocabulary logits and activations. `--chunk-size` controls the
-temporary probability buffers.
+Regenerate older problem-only splits from the source data. Short runs consume prefixes
+of the same ordered stream. Use a fresh output directory for each run.
+
+## Train and check a matched pair
+
+Choose the same positive token KL cap (nats) and batch size (problems per update)
+for both runs. Pin the model and tokenizer to an immutable revision. The Bash example
+uses 10,240 new tokens as a shared **training choice**. The training cap, batch size
+and pointwise KL clipping threshold are configurable. The held-out math budget is
+specified separately.
+
+```bash
+kpt-train --method matched --model Qwen/Qwen3-8B --revision "$REVISION" \
+  --train data/split/train.jsonl --output runs/pair --steps 3413 \
+  --batch-size "$BATCH_SIZE" --clip-kl "$TOKEN_KL_CAP" \
+  --max-new-tokens 10240 --radius 0.004 --seed 0
+kpt-check-pair runs/pair/kpt runs/pair/opsd
+```
+
+The paired command runs both methods sequentially from fresh initializations and
+resets the rollout seed by position in the stream. Only target construction changes.
+Use `--method kpt` or `--method opsd` for separate jobs with the same arguments.
+Each run writes `config.json` and `rollouts.jsonl` locally. The checker compares the
+ordered problem–solution digest, prompt and model configuration, generation settings,
+adapter and optimizer options. It verifies each response's step, index, requested cap,
+actual length and stopping reason. A natural EOS at the cap is counted separately
+from length truncation. A context overflow raises an error without shortening the cap.
+
+The single-device trainer also accepts `Qwen/Qwen3-1.7B`, `openai/gpt-oss-20b` or
+local model directories. MXFP4 weights are dequantized. Budget memory for the model,
+both full-vocabulary logits and activations. `--chunk-size` bounds the temporary
+probability buffers.
 
 | Setting | Value |
 | --- | --- |
 | LoRA rank and scale | 8 and 16 |
 | AdamW learning rate and maximum gradient norm | 0.00002 and 1.0 |
 | Precision | BF16 |
-| Sampling temperature, top-p, top-k | 0.6, 0.95, 20 |
+| Training temperature, top-p, top-k | 0.6, 0.95, 20 |
 | Reasoning radius | 0.004 nats per token |
-| Preference runs | 1,000 steps per radius from 0.001, 0.004, 0.016, 0.040 and a matched OPSD run |
+| Preference comparison | 1,000 updates per radius (0.001, 0.004, 0.016, 0.040) plus raw OPSD |
 
-The default settings are `--modules q_proj k_proj v_proj o_proj`,
-`--weight-decay 0.01`, training `--max-new-tokens 10240` and `--seed 0`. The Qwen3-8B
-reasoning run spans 3,413 optimizer updates across 64 episodes. Use `--save-steps`
-with the cumulative step indices for episodes 16, 32 and 48 from your run schedule.
-The final adapter is always saved.
+Other defaults include `--modules q_proj k_proj v_proj o_proj`, `--weight-decay 0.01`
+and training `--seed 0`. For the 64-episode Qwen3-8B run, specify 3,413 optimizer
+steps. Supply cumulative optimizer step indices with `--save-steps` for intermediate
+episodes 16, 32 and 48 according to the actual episode schedule. The final adapter
+is always saved. For coefficient controls use `--method tokenwise`, `--method fixed
+--alpha A` or `--method linear --alpha A --alpha-end B` with calibrated values.
 
-For the coefficient controls, use `--method tokenwise`, `--method fixed --alpha A` or
-`--method linear --alpha A --alpha-end B`. Supply the calibrated coefficient or
-schedule endpoints. `--system` replaces only the scoring instruction.
-
-## Evaluate
+## Evaluation protocols
 
 ```bash
-kpt-eval --model Qwen/Qwen3-8B --revision "$REVISION" --adapter runs/kpt/step-3413 \
-  --task math --data data/amc.jsonl --seed 0
+kpt-eval --model Qwen/Qwen3-8B --revision "$REVISION" --adapter runs/pair/kpt/step-3413 \
+  --task math --data data/amc.jsonl --seed 100 --decoding greedy --max-new-tokens 10240
 ```
 
 Omit `--adapter` for the base model. Evaluation prints JSON to standard output.
 
-- **Math** uses `problem` and `answer`. Math-Verify checks the last complete boxed
-  final answer. Missing or malformed answers fail. The default is one matched-seed
-  sample per query with a 10,240-token limit. Use `--samples 8` for Pass@8 or
-  `--max-new-tokens 20480` for the longer budget.
-- **Preference** uses `--task preference` with `prompt` or chat `messages`, plus
-  `preferred` and `rejected` response strings. Each recorded response is teacher-forced
-  without appending EOS. The evaluator computes the mean difference in per-token log
-  probabilities and its sample standard error.
-- **SATQuest** uses `--task satquest` with `dimacs`, `problem_type` (`SATSP` or `SATDP`)
-  and optional `format` (default `math`). The evaluator decodes greedily and uses the
-  SATQuest verifier to check binary assignments or decisions.
-- **LogicSkills and LiveCodeBench** use `--task logic` (greedy) or `--task code`
-  with `--verifier package.module:function`. Provide the benchmark's own `messages`
-  or `prompt` and a trusted wrapper accepting `(row, completion)`. Return a boolean,
-  including false for malformed output. Use the external LogicSkills
-  formal checker or the isolated LiveCodeBench execution harness. This package never
-  executes generated programs itself.
+- **Main math and logic** use one greedy response per question with seed 100.
+  Temperature zero is implemented with `do_sample=False`. Math uses a 10,240-token
+  limit and `problem` and `answer` fields. Math-Verify checks the boxed final answer.
+  Missing and malformed answers fail. For the longer math control use
+  `--max-new-tokens 20480`. Each query has equal weight.
+- **Sampled math audits** use `--decoding sampled --seed S` for a single stochastic
+  response or `--samples 8` for Pass@8. Both use temperature 0.6, top-p 0.95 and
+  top-k 20. The evaluator records the protocol with each summary. Greedy decoding
+  has no sampling randomness. Changing its seed does not define a sampling audit.
+- **SATQuest** uses `--task satquest` with `dimacs`, `problem_type` (`SATSP` or
+  `SATDP`) and optional `format` (default `math`). The SATQuest verifier checks binary
+  assignments or decisions.
+- **LogicSkills and LiveCodeBench** use `--task logic` or `--task code` with
+  `--verifier package.module:function`. Supply the task's `messages` or `prompt` and a
+  trusted wrapper accepting `(row, completion)`. Return false for malformed responses.
+  Use the external formal checker or isolated code execution harness.
 
 ## Fixed-prefix audits
 
-Supply a JSON array of two answer-free paraphrases in `data/variants.json`.
-The primary instruction is added automatically. All three views score the same
-ordinary-prompt rollout for each development problem.
+Supply two additional teacher instruction strings as a JSON array. Each replaces
+only the instruction following the reference delimiter. The problem, reference
+solution and sampled student prefix stay fixed for every instruction and radius.
 
 ```bash
 kpt-audit --model Qwen/Qwen3-8B --revision "$REVISION" --data data/split/dev.jsonl \
   --variants data/variants.json --seed 0
 ```
 
-The sweep pools token KL by variant and selects the largest candidate below every
-variant's raw KL. Run separately with `--posthoc` on JSONL containing
-`problem` and `response` for reference-token gains. This mode skips selection.
-[Audit utilities](kpt/audit.py) also compute policy KL, entropy retention and cosine
-distance for paired style embeddings, including the trailing eight-episode average.
+The sweep selects the largest radius below the pooled raw KL for each of the three
+variants. Selection uses no correctness scores. Run `--posthoc` separately on rows
+with an added `response` field for teacher-forced reference-token gains.
+[Audit utilities](kpt/audit.py) also measure policy KL, entropy retention and cosine
+distance between paired style embeddings.
+
+### Continuation-verified token gains
+
+For this separate probe add a verified `answer` to each problem–solution pair.
+Choose the candidate pool size and number of positions explicitly.
+
+```bash
+kpt-probe --model Qwen/Qwen3-8B --revision "$REVISION" --data data/probe.jsonl \
+  --candidate-k "$CANDIDATE_K" --positions "$POSITIONS" --trials 8
+```
+
+At each sampled position the probe pools the top-k candidates from both views.
+It forces each token and draws eight continuations with the ordinary student under
+the remaining budget. Math-Verify scores the complete response. The highest pass
+count wins, with ties resolved by token ID. Each radius reuses these outcomes and
+the same full-response logits. Gain ratios use positive raw gains. Unresolved
+all-zero positions have null retention. The optional comparison in the output
+matches a zero-pass candidate by raw log-probability gain at that prefix.
+Zero observed passes describe a finite sample, not proof that a token is wrong.
+
+## Paired preferences
+
+```bash
+kpt-eval --task preference --model Qwen/Qwen3-8B --revision "$REVISION" \
+  --adapter runs/preference/kpt/step-1000 --compare-adapter runs/preference/opsd/step-1000 \
+  --data data/pairs.jsonl --replicates 10000 --seed 100
+```
+
+Each row supplies `prompt` or `messages`, `preferred` and `rejected`. Score both
+responses by their mean teacher-forced log probabilities without appending EOS.
+One policy gives the pair count, mean margin and sample SEM. A second adapter adds
+the paired difference (first minus second), a percentile bootstrap 95% interval
+and a two-sided paired sign-flip test.
+
+For a new blinded comparison supply one row per question with `id`, `prompt`,
+`kpt`, `base` and `opsd`. For the full SATQuest study, use all 672 questions.
+Give each of three raters only their randomized sheet. Keep the key private.
+Raters enter `A`, `B` or `tie` for each item.
+
+```bash
+kpt-blind prepare --data data/comparisons.jsonl --output runs/blind --seed "$BLIND_SEED"
+kpt-blind score --key runs/blind/key.json --sheets runs/blind/rater-{1,2,3}.jsonl
+```
+
+The scorer checks coverage, restores the randomized sides, then reports per-comparison
+votes, majority counts, pairwise agreement and Fleiss' kappa. Three different votes
+remain unresolved. These tools operate on supplied judgments.

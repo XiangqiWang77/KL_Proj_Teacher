@@ -132,3 +132,39 @@ def policy_drift(current: Tensor, initial: Tensor, chunk_size: int = 128) -> dic
         )
     kl, entropy, start = torch.cat(terms).mean(0).tolist()
     return {"kl": kl, "entropy": entropy, "entropy_ratio": entropy / start if start else None}
+
+
+def paired_margins(
+    first: Sequence[float], second: Sequence[float], *, seed: int = 100, repeats: int = 10_000
+) -> dict:
+    """Resample aligned Arena pairs. The signed contrast is first minus second."""
+    import numpy as np
+
+    if len(first) != len(second) or len(first) < 2 or repeats < 1:
+        raise ValueError("Expected at least two matched pairs and positive repeats")
+    diff = np.asarray(first, dtype=np.float64) - np.asarray(second, dtype=np.float64)
+    if not np.isfinite(diff).all():
+        raise ValueError("Nonfinite margins")
+    observed = diff.mean()
+    bootstrap, randomization = [
+        np.random.default_rng(s) for s in np.random.SeedSequence(seed).spawn(2)
+    ]
+    means = []
+    extreme = 0
+    # Bound memory even for very large collections of preference pairs.
+    batch = max(1, min(256, 1_000_000 // len(diff)))
+    for offset in range(0, repeats, batch):
+        shape = min(batch, repeats - offset), len(diff)
+        means.extend(bootstrap.choice(diff, size=shape).mean(axis=1))
+        flipped = (randomization.choice([-1.0, 1.0], size=shape) * diff).mean(axis=1)
+        extreme += int((np.abs(flipped) >= abs(observed)).sum())
+    return {
+        "first": mean_sem(first),
+        "second": mean_sem(second),
+        "pairs": len(diff),
+        "mean_difference": float(observed),
+        "paired_bootstrap_95": np.quantile(means, [0.025, 0.975]).tolist(),
+        "two_sided_sign_flip_p": (extreme + 1) / (repeats + 1),
+        "seed": seed,
+        "replicates": repeats,
+    }

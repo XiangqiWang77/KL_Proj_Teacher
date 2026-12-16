@@ -1,6 +1,7 @@
 """On-policy training with matched KPT, OPSD and coefficient controls."""
 
 import argparse
+import gc
 import json
 import math
 from dataclasses import dataclass
@@ -10,18 +11,21 @@ import torch
 from torch import Tensor
 from transformers import set_seed
 
-from .data import training_stream
+from .data import Example, training_stream
 from .model import (
     TARGET_MODULES,
+    TRAIN_BUDGET,
     adapt,
     generate,
     load_model,
     model_arguments,
     prompt_ids,
     score,
+    stop_reason,
 )
 from .projection import RADIUS, forward_kl, project
-from .prompts import PRIVILEGED, training_messages
+from .prompts import student_messages, teacher_messages
+from .protocol import check_pair, protocol
 
 
 @dataclass(frozen=True)
@@ -68,7 +72,7 @@ def update(
     model,
     tokenizer,
     optimizer,
-    problems: list[str],
+    examples: list[Example],
     target: Target,
     *,
     clip_kl: float,
@@ -76,19 +80,34 @@ def update(
     progress: float = 0.0,
     chunk_size: int = 128,
     grad_norm: float = 1.0,
-    system: str = PRIVILEGED,
+    rollout_seed: int | None = None,
 ) -> dict:
     """One optimizer update. Weights stay fixed until all B responses contribute."""
-    if not problems or not system.strip():
-        raise ValueError("A nonempty batch and privileged instruction are required")
+    if not examples:
+        raise ValueError("Expected a nonempty batch")
     optimizer.zero_grad(set_to_none=True)
     total_loss = torch.zeros((), device=model.device)
     alpha_sum = torch.zeros_like(total_loss)
     tokens = 0
-    for text in problems:
-        ordinary = prompt_ids(tokenizer, training_messages(text), model.device)
-        privileged = prompt_ids(tokenizer, training_messages(text, system), model.device)
+    rollouts = []
+    for index, example in enumerate(examples):
+        ordinary = prompt_ids(tokenizer, student_messages(example.problem), model.device)
+        privileged = prompt_ids(
+            tokenizer,
+            teacher_messages(example.problem, example.reference_solution),
+            model.device,
+        )
+        if rollout_seed is not None:
+            set_seed((rollout_seed + index) % 2**32)
         response = generate(model, ordinary, budget)
+        rollouts.append(
+            {
+                "index": index,
+                "length": len(response),
+                "max_new_tokens": budget,
+                "stop": stop_reason(model, response, budget),
+            }
+        )
         with torch.no_grad():
             proposal = score(model, privileged, response)
         # These backbones have zero dropout. Training mode enables activation checkpointing.
@@ -96,8 +115,8 @@ def update(
         student = score(model, ordinary, response)
         alpha = target.coefficient(student, proposal, progress, chunk_size)
         loss = forward_kl(student, proposal, alpha, clip_kl=clip_kl, chunk_size=chunk_size)
-        (loss / len(problems)).backward()
-        total_loss += loss.detach() / len(problems)
+        (loss / len(examples)).backward()
+        total_loss += loss.detach() / len(examples)
         tokens += len(response)
         alpha_sum += alpha.expand(len(response)).sum()
         del proposal, student, loss
@@ -105,7 +124,12 @@ def update(
     torch.nn.utils.clip_grad_norm_(model.parameters(), grad_norm, error_if_nonfinite=True)
     optimizer.step()
     model.eval()
-    return {"loss": total_loss.item(), "tokens": tokens, "alpha": alpha_sum.item() / tokens}
+    return {
+        "rollouts": rollouts,
+        "loss": total_loss.item(),
+        "tokens": tokens,
+        "alpha": alpha_sum.item() / tokens,
+    }
 
 
 def main() -> None:
@@ -122,15 +146,14 @@ def main() -> None:
         "--save-steps", nargs="+", type=int, default=[], help="Additional checkpoint steps"
     )
     parser.add_argument(
-        "--method", choices=["kpt", "opsd", "tokenwise", "fixed", "linear"], default="kpt"
+        "--method",
+        choices=["matched", "kpt", "opsd", "tokenwise", "fixed", "linear"],
+        default="kpt",
     )
     parser.add_argument("--radius", type=float, default=RADIUS)
     parser.add_argument("--alpha", type=float)
     parser.add_argument("--alpha-end", type=float)
-    parser.add_argument(
-        "--system", default=PRIVILEGED, help="Scoring instruction for prompt controls"
-    )
-    parser.add_argument("--max-new-tokens", type=int, default=10240)
+    parser.add_argument("--max-new-tokens", type=int, default=TRAIN_BUDGET)
     parser.add_argument("--chunk-size", type=int, default=128)
     parser.add_argument("--rank", type=int, default=8)
     parser.add_argument("--scale", type=int, default=16)
@@ -160,7 +183,8 @@ def main() -> None:
             )
     if any(not 1 <= i <= args.steps for i in args.save_steps):
         parser.error("Checkpoint steps must fall inside the training run")
-    target = Target(args.method, args.radius, args.alpha, args.alpha_end)
+    methods = ("kpt", "opsd") if args.method == "matched" else (args.method,)
+    targets = [Target(m, args.radius, args.alpha, args.alpha_end) for m in methods]
     stream = training_stream(args.train)
     n = args.steps * args.batch_size
     if len(stream) < n:
@@ -168,10 +192,21 @@ def main() -> None:
     if args.output.exists() and any(args.output.iterdir()):
         parser.error("Choose an empty output directory to keep runs separate")
 
+    for target in targets:
+        output = args.output / target.method if args.method == "matched" else args.output
+        run(args, target, stream[:n], output)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    if args.method == "matched":
+        print(json.dumps(check_pair(args.output / "kpt", args.output / "opsd")))
+
+
+def run(args, target: Target, stream: list[Example], output: Path):
     set_seed(args.seed)
     base, tokenizer = load_model(args)
     if getattr(base.config, "attention_dropout", 0):
-        parser.error("Matched scoring requires zero attention dropout")
+        raise ValueError("Matched scoring requires zero attention dropout")
     model = adapt(base, args.rank, args.scale, args.modules)
     if not args.no_checkpointing:
         model.gradient_checkpointing_enable(
@@ -182,26 +217,32 @@ def main() -> None:
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
-    args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "config.json").write_text(json.dumps(vars(args), default=str, indent=2))
-    for step in range(1, args.steps + 1):
-        start = (step - 1) * args.batch_size
-        stats = update(
-            model,
-            tokenizer,
-            optimizer,
-            stream[start : start + args.batch_size],
-            target,
-            clip_kl=args.clip_kl,
-            budget=args.max_new_tokens,
-            grad_norm=args.grad_norm,
-            progress=(step - 1) / max(args.steps - 1, 1),
-            chunk_size=args.chunk_size,
-            system=args.system,
-        )
-        print(json.dumps({"step": step, **stats}), flush=True)
-        if step == args.steps or step in args.save_steps:
-            model.save_pretrained(args.output / f"step-{step}", safe_serialization=True)
+    output.mkdir(parents=True, exist_ok=True)
+    config = protocol(args, stream, model, tokenizer)
+    config["method"] = target.method
+    (output / "config.json").write_text(json.dumps(config, indent=2))
+    with (output / "rollouts.jsonl").open("x") as log:
+        for step in range(1, args.steps + 1):
+            start = (step - 1) * args.batch_size
+            stats = update(
+                model,
+                tokenizer,
+                optimizer,
+                stream[start : start + args.batch_size],
+                target,
+                clip_kl=args.clip_kl,
+                budget=args.max_new_tokens,
+                grad_norm=args.grad_norm,
+                progress=(step - 1) / max(args.steps - 1, 1),
+                chunk_size=args.chunk_size,
+                rollout_seed=args.seed + start,
+            )
+            for record in stats.pop("rollouts"):
+                print(json.dumps({"step": step, **record}), file=log)
+            log.flush()
+            print(json.dumps({"method": target.method, "step": step, **stats}), flush=True)
+            if step == args.steps or step in args.save_steps:
+                model.save_pretrained(output / f"step-{step}", safe_serialization=True)
 
 
 if __name__ == "__main__":

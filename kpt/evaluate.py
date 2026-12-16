@@ -1,6 +1,7 @@
 """Held-out evaluation of a base model or a saved LoRA adapter."""
 
 import argparse
+import gc
 import importlib
 import json
 from pathlib import Path
@@ -10,9 +11,9 @@ from peft import PeftModel
 from transformers import set_seed
 
 from .answers import math_correct
-from .audit import mean_sem, sequence_score
+from .audit import mean_sem, paired_margins, sequence_score
 from .data import problem, rows
-from .model import generate, load_model, model_arguments, prompt_ids, score
+from .model import SAMPLING, generate, load_model, model_arguments, prompt_ids, score
 from .prompts import MATH_BUDGET, math_messages
 from .sat import sat_messages, verify_sat
 
@@ -66,8 +67,9 @@ def evaluate(
     records,
     *,
     task: str,
-    seed: int,
-    budget: int,
+    seed: int = 100,
+    budget: int = MATH_BUDGET,
+    decoding: str | None = None,
     samples: int = 1,
     verifier=None,
 ) -> dict:
@@ -75,6 +77,13 @@ def evaluate(
     if task == "preference":
         return mean_sem([preference_margin(model, tokenizer, row) for row in records])
 
+    decoding = decoding or ("sampled" if samples == 8 else "greedy")
+    if decoding not in {"greedy", "sampled"} or samples not in {1, 8}:
+        raise ValueError("Unsupported generation protocol")
+    greedy = decoding == "greedy"
+    if (samples > 1 and greedy) or (task != "math" and not greedy):
+        raise ValueError("Pass@8 requires sampling. Only math supports sampled audits.")
+    set_seed(seed)
     solved = caps = tokens = n = 0
     for i, row in enumerate(records):
         if task == "math":
@@ -87,8 +96,9 @@ def evaluate(
         passed = False
         for draw in range(samples):
             # Changing completion lengths does not change the next query's seed.
-            set_seed((seed + i + draw * 1_000_003) % 2**32)
-            response = generate(model, ids, budget, greedy=task in {"logic", "satquest"})
+            if not greedy:
+                set_seed((seed + i + draw * 1_000_003) % 2**32)
+            response = generate(model, ids, budget, greedy=greedy)
             answer = final_text(tokenizer, response)
             caps += int(len(response) == budget)
             tokens += len(response)
@@ -104,6 +114,15 @@ def evaluate(
     if not n:
         raise ValueError("Empty evaluation stream")
     return {
+        "protocol": {
+            "task": task,
+            "decoding": decoding,
+            "seed": seed,
+            "samples": samples,
+            "max_new_tokens": budget,
+            "do_sample": not greedy,
+            **({"temperature": 0.0} if greedy else SAMPLING),
+        },
         "questions": n,
         f"pass@{samples}": solved / n,
         "cap_rate": caps / (n * samples),
@@ -113,7 +132,18 @@ def evaluate(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    model_arguments(parser)
+    model_arguments(parser, default_seed=100)
+    parser.add_argument(
+        "--decoding",
+        choices=("greedy", "sampled"),
+        help="Greedy by default. Pass@8 uses sampling.",
+    )
+    parser.add_argument(
+        "--compare-adapter",
+        type=Path,
+        help="For paired preference analysis, subtract this adapter's margins",
+    )
+    parser.add_argument("--replicates", type=int, default=10_000)
     parser.add_argument("--adapter", type=Path, help="Omit for the unadapted model")
     parser.add_argument(
         "--task", required=True, choices=("math", "preference", "satquest", "logic", "code")
@@ -129,7 +159,30 @@ def main() -> None:
         parser.error("Supply the benchmark-specific --verifier")
     if args.task != "math" and args.samples != 1:
         parser.error("Multiple samples are supported for math only")
+    if args.decoding == "greedy" and args.samples > 1:
+        parser.error("Pass@8 requires sampled decoding")
+    if args.decoding == "sampled" and args.task != "math":
+        parser.error("Sampled decoding is a separate math audit")
+    if args.compare_adapter and args.task != "preference":
+        parser.error("--compare-adapter requires --task preference")
     verify = _verifier(args.verifier) if args.verifier else None
+    if args.compare_adapter:
+        pairs = list(rows(args.data))
+
+        def score_all(adapter):
+            model, tokenizer = load_model(args)
+            if adapter:
+                model = PeftModel.from_pretrained(model, adapter, is_trainable=False)
+            model.eval()
+            return [preference_margin(model, tokenizer, row) for row in pairs]
+
+        first = score_all(args.adapter)
+        gc.collect()
+        second = score_all(args.compare_adapter)
+        print(
+            json.dumps(paired_margins(first, second, seed=args.seed, repeats=args.replicates))
+        )
+        return
     set_seed(args.seed)
     model, tokenizer = load_model(args)
     if args.adapter:
@@ -141,6 +194,7 @@ def main() -> None:
         task=args.task,
         seed=args.seed,
         samples=args.samples,
+        decoding=args.decoding,
         budget=args.max_new_tokens,
         verifier=verify,
     )

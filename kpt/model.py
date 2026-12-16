@@ -13,15 +13,17 @@ from transformers import (
     Mxfp4Config,
 )
 
+TRAIN_BUDGET = 10_240
+SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
 TARGET_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj")
 
 
-def model_arguments(parser: argparse.ArgumentParser) -> None:
+def model_arguments(parser: argparse.ArgumentParser, *, default_seed: int = 0) -> None:
     parser.add_argument("--model", required=True, help="HF ID or local model directory")
     parser.add_argument("--revision", help="Pin both tokenizer and model to this revision")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=default_seed)
 
 
 def load_model(args):
@@ -78,7 +80,7 @@ def generate(model, prompt: Tensor, budget: int, *, greedy: bool = False) -> Ten
         raise ValueError("Generation budget must be positive")
     _check_context(model, len(prompt) + budget)
     model.eval()
-    settings = {} if greedy else {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+    settings = {} if greedy else SAMPLING
     config = GenerationConfig(
         do_sample=not greedy,
         max_new_tokens=budget,
@@ -92,8 +94,19 @@ def generate(model, prompt: Tensor, budget: int, *, greedy: bool = False) -> Ten
         input_ids=prompt[None],
         attention_mask=torch.ones_like(prompt)[None],
         generation_config=config,
+        use_model_defaults=False,
     )
     return output[0, len(prompt) :].clone()
+
+
+def stop_reason(model, response: Tensor, budget: int) -> str:
+    eos = model.generation_config.eos_token_id
+    ids = [eos] if isinstance(eos, int) else (eos or [])
+    if len(response) > budget or not len(response):
+        raise ValueError("Response length outside the requested budget")
+    if ids and response[-1].item() in ids:
+        return "eos"
+    return "length" if len(response) == budget else "other"
 
 
 def score(model, prompt: Tensor, response: Tensor) -> Tensor:

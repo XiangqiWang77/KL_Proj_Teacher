@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "On-policy self-distillation with a response-level KL constraint"
 requires-python = ">=3.10"
 dependencies = [
+    "numpy>=1.24",
     "torch>=2.7,<2.10",
     "transformers>=4.57.1,<5",
     "peft>=0.17,<0.19",
@@ -20,6 +21,9 @@ sat = ["satquest==0.2.0"]
 math = ["math-verify[antlr4_13_2]>=0.7"]
 
 [project.scripts]
+kpt-blind = "kpt.blind:main"
+kpt-probe = "kpt.probe:main"
+kpt-check-pair = "kpt.protocol:main"
 kpt-audit = "kpt.sweep:main"
 kpt-train = "kpt.train:main"
 kpt-prepare = "kpt.data:main"

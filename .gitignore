@@ -18,3 +18,5 @@ checkpoints/
 *.csv
 *.pdf
 wandb/
+
+key.json

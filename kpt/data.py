@@ -1,10 +1,11 @@
-"""Deterministic, answer-free streams from local DeepMath JSONL."""
+"""Deterministic, problem and reference pairs from local DeepMath JSONL."""
 
 import argparse
 import json
 import random
 import unicodedata
 from collections.abc import Iterable, Iterator
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .answers import last_box, math_correct
@@ -32,21 +33,38 @@ def problem(row: dict) -> str:
     return value
 
 
-def training_stream(path: Path) -> list[str]:
+@dataclass(frozen=True)
+class Example:
+    problem: str
+    reference_solution: str
+
+    def __post_init__(self):
+        for name, text in asdict(self).items():
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(f"Missing or blank {name}")
+
+
+def training_stream(path: Path) -> list[Example]:
     stream = []
     seen = set()
-    for row in rows(path):
-        if row.keys() != {"problem"}:
+    for index, row in enumerate(rows(path), 1):
+        if row.keys() != {"problem", "reference_solution"}:
             raise ValueError(
-                "Training rows must contain only 'problem'. Run kpt-prepare first."
+                f"Row {index} requires only problem and reference_solution. Run kpt-prepare."
             )
-        text = problem(row)
-        key = normalize(text)
+        example = Example(**row)
+        key = normalize(example.problem)
         if key in seen:
-            raise ValueError("Duplicate training problem")
+            raise ValueError(f"Duplicate training problem at row {index}")
         seen.add(key)
-        stream.append(text)
+        stream.append(example)
     return stream
+
+
+def solutions(row: dict) -> list[str]:
+    fields = ["reference_solution", "solution"]
+    fields.extend(sorted(k for k in row if k.startswith("r1_solution_")))
+    return [row[f] for f in fields if isinstance(row.get(f), str) and row[f].strip()]
 
 
 def _consistent(reference: str, candidate: str) -> bool:
@@ -55,9 +73,11 @@ def _consistent(reference: str, candidate: str) -> bool:
     return math_correct(reference, r"\boxed{" + candidate + "}")
 
 
-def prepare(source: Iterable[dict], held_out: Iterable[dict], seed: int) -> tuple[list, list]:
+def prepare(
+    source: Iterable[dict], held_out: Iterable[dict], seed: int
+) -> tuple[list[Example], list[Example]]:
     excluded = {normalize(problem(row)) for row in held_out}
-    kept: dict[str, str] = {}
+    kept: dict[str, Example] = {}
     answers: dict[str, str] = {}
     for row in source:
         level = float(row.get("difficulty", row.get("level", -1)))
@@ -67,16 +87,15 @@ def prepare(source: Iterable[dict], held_out: Iterable[dict], seed: int) -> tupl
         key = normalize(text)
         if key in excluded:
             continue
-        kept.setdefault(key, text)
+        references = solutions(row)
+        if references:
+            kept.setdefault(key, Example(text, references[0]))
         answer = row.get("final_answer", row.get("answer"))
         candidates = [str(answer)] if answer is not None and str(answer).strip() else []
-        for name, solution in row.items():
-            if (name == "solution" or name.startswith("r1_solution_")) and isinstance(
-                solution, str
-            ):
-                boxed = last_box(solution)
-                if boxed:
-                    candidates.append(boxed)
+        for solution in references:
+            boxed = last_box(solution)
+            if boxed:
+                candidates.append(boxed)
         for candidate in candidates:
             candidate = last_box(candidate) or candidate
             if not _consistent(answers.setdefault(key, candidate), candidate):
@@ -86,7 +105,7 @@ def prepare(source: Iterable[dict], held_out: Iterable[dict], seed: int) -> tupl
     ordered = [v for k, v in kept.items() if k not in excluded]
     if not ordered:
         raise ValueError(
-            "No eligible examples. Check numeric difficulty/level and problem fields."
+            "No eligible examples. Check difficulty, problem and worked solution fields."
         )
     dev = set(random.Random(seed).sample(range(len(ordered)), round(0.05 * len(ordered))))
     return (
@@ -113,8 +132,8 @@ def main() -> None:
     args.output.mkdir(exist_ok=True, parents=True)
     for name, split in (("train", train), ("dev", dev)):
         with (args.output / f"{name}.jsonl").open("x", encoding="utf-8") as out:
-            for text in split:
-                print(json.dumps({"problem": text}, ensure_ascii=False), file=out)
+            for example in split:
+                print(json.dumps(asdict(example), ensure_ascii=False), file=out)
 
 
 if __name__ == "__main__":
