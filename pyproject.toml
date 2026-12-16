@@ -16,11 +16,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+stats = ["scipy>=1.10"]
 test = ["pytest>=8"]
 sat = ["satquest==0.2.0"]
 math = ["math-verify[antlr4_13_2]>=0.7"]
 
 [project.scripts]
+kpt-compare = "kpt.compare:main"
 kpt-blind = "kpt.blind:main"
 kpt-probe = "kpt.probe:main"
 kpt-check-pair = "kpt.protocol:main"

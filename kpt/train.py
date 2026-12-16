@@ -11,6 +11,7 @@ import torch
 from torch import Tensor
 from transformers import set_seed
 
+from .audit import sequence_score
 from .data import Example, training_stream
 from .model import (
     TARGET_MODULES,
@@ -25,7 +26,7 @@ from .model import (
 )
 from .projection import RADIUS, forward_kl, project
 from .prompts import student_messages, teacher_messages
-from .protocol import check_pair, protocol
+from .protocol import check_pair, digest, protocol
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,7 @@ def update(
     chunk_size: int = 128,
     grad_norm: float = 1.0,
     rollout_seed: int | None = None,
+    diagnostics: bool = False,
 ) -> dict:
     """One optimizer update. Weights stay fixed until all B responses contribute."""
     if not examples:
@@ -114,7 +116,22 @@ def update(
         model.train()
         student = score(model, ordinary, response)
         alpha = target.coefficient(student, proposal, progress, chunk_size)
-        loss = forward_kl(student, proposal, alpha, clip_kl=clip_kl, chunk_size=chunk_size)
+        loss = forward_kl(
+            student,
+            proposal,
+            alpha,
+            clip_kl=clip_kl,
+            chunk_size=chunk_size,
+            diagnostics=rollouts[-1],
+        )
+        if diagnostics:
+            from .evaluate import final_text
+
+            rollouts[-1].update(
+                problem_hash=digest(example.problem),
+                completion=final_text(tokenizer, response),
+                sampled_nll=-sequence_score(student.detach(), response, chunk_size),
+            )
         (loss / len(examples)).backward()
         total_loss += loss.detach() / len(examples)
         tokens += len(response)
@@ -163,6 +180,11 @@ def main() -> None:
     parser.add_argument("--grad-norm", type=float, default=1.0)
     parser.add_argument(
         "--no-checkpointing", action="store_true", help="Disable activation checkpointing"
+    )
+    parser.add_argument(
+        "--record-diagnostics",
+        action="store_true",
+        help="Save local student completions and token NLL for offline verification",
     )
     args = parser.parse_args()
 
@@ -236,6 +258,7 @@ def run(args, target: Target, stream: list[Example], output: Path):
                 progress=(step - 1) / max(args.steps - 1, 1),
                 chunk_size=args.chunk_size,
                 rollout_seed=args.seed + start,
+                diagnostics=args.record_diagnostics,
             )
             for record in stats.pop("rollouts"):
                 print(json.dumps({"step": step, **record}), file=log)

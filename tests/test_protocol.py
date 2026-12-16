@@ -175,3 +175,66 @@ def test_blinding_and_agreement():
     assert summary["opsd"]["fleiss_kappa"] is None
     with pytest.raises(ValueError):
         summarize(key, [sheets[0]] * 3)
+
+
+def test_episode_windows_and_rewards(tmp_path):
+    from kpt.protocol import digest, episode_metrics
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"steps": 9, "batch_size": 1, "record_diagnostics": True})
+    )
+    lines = [
+        json.dumps(
+            {
+                "step": step,
+                "length": step,
+                "index": 0,
+                "sampled_nll": 0.2,
+                "problem_hash": digest("p"),
+                "completion": r"\boxed{1}",
+            }
+        )
+        for step in range(1, 10)
+    ]
+    (tmp_path / "rollouts.jsonl").write_text("\n".join(lines))
+    metrics = episode_metrics(tmp_path, list(range(1, 10)), {digest("p"): "1"})
+    assert "trailing_8" not in metrics[6]
+    assert metrics[7]["trailing_8"]["mean_length"] == 4.5
+    assert metrics[8]["trailing_8"]["reward"] == 1.0
+    with pytest.raises(ValueError):
+        episode_metrics(tmp_path, [3, 6, 8])
+
+
+def test_paired_questions_and_seed_protocols():
+    pytest.importorskip("scipy")
+    from kpt.compare import compare
+
+    def report(method, hits, train=1, seed=100, decoding="greedy"):
+        return {
+            "method": method,
+            "training_seed": train,
+            "checkpoint": method + str(train),
+            "protocol": {"task": "math", "samples": 1, "seed": seed, "decoding": decoding},
+            "train_protocol": "a",
+            "step": "final",
+            "backbone": "shared",
+            "query_hashes": list(range(4)),
+            "correct": [i < hits for i in range(4)],
+        }
+
+    a, b = report("kpt", 4), report("opsd", 1)
+    assert compare([a], [b], "single")["exact_mcnemar_p"] == 0.25
+    with pytest.raises(ValueError, match="ordered"):
+        compare([a], [dict(b, query_hashes=[2, 1, 0, 3])], "single")
+    with pytest.raises(ValueError, match="sampling"):
+        compare([a, a], [b, b], "decoding")
+    training = compare(
+        [a, report("kpt", 2, train=3)], [b, report("opsd", 2, train=3)], "training"
+    )
+    assert training["kpt_mean_pct"] == 75.0
+    first = [report("kpt", i, seed=i, decoding="sampled") for i in range(1, 4)]
+    second = [report("opsd", i, seed=i, decoding="sampled") for i in range(1, 4)]
+    assert compare(first, second, "decoding")["two_sided_welch_p"] == 1
+    first[1]["checkpoint"] = "changed"
+    with pytest.raises(ValueError, match="fixed"):
+        compare(first, second, "decoding")

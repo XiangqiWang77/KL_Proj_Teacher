@@ -88,18 +88,15 @@ def _pointwise(student: Tensor, proposal: Tensor, alpha: Tensor) -> Tensor:
     return _kl(target, _precision(student).log_softmax(-1))
 
 
-def forward_kl(
+def token_kl(
     student: Tensor,
     proposal: Tensor,
     alpha: Tensor,
     *,
-    clip_kl: float | None = None,
     chunk_size: int = 128,
 ) -> Tensor:
-    """Mean token KL(target || student). Only the ordinary student receives gradients."""
+    """Full-vocabulary KL per response position. Only the ordinary student receives gradients."""
     _check(student, proposal, chunk_size)
-    if clip_kl is not None and (clip_kl <= 0 or not math.isfinite(clip_kl)):
-        raise ValueError("clip_kl must be finite and positive")
     if alpha.shape not in ((), (len(student),)) or not ((alpha >= 0) & (alpha <= 1)).all():
         raise ValueError("Expected a scalar or one coefficient per position in [0, 1]")
     losses = []
@@ -114,5 +111,24 @@ def forward_kl(
             )
         else:
             values = _pointwise(*args)
-        losses.append(values if clip_kl is None else values.clamp_max(clip_kl))
-    return torch.cat(losses).mean()
+        losses.append(values)
+    return torch.cat(losses)
+
+
+def forward_kl(
+    student: Tensor,
+    proposal: Tensor,
+    alpha: Tensor,
+    *,
+    clip_kl: float | None = None,
+    chunk_size: int = 128,
+    diagnostics: dict | None = None,
+) -> Tensor:
+    """Log achieved target KL before the pointwise cap, and fit the capped loss."""
+    if clip_kl is not None and (clip_kl <= 0 or not math.isfinite(clip_kl)):
+        raise ValueError("clip_kl must be finite and positive")
+    values = token_kl(student, proposal, alpha, chunk_size=chunk_size)
+    if diagnostics is not None:
+        diagnostics["target_kl"] = values.detach().mean().item()
+        diagnostics["alpha"] = alpha.detach().mean().item()
+    return (values if clip_kl is None else values.clamp_max(clip_kl)).mean()

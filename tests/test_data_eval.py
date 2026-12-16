@@ -154,6 +154,7 @@ def test_cli_round_trip(tmp_path, monkeypatch, capsys, model, tokenizer):
             "kpt-train",
             "--method",
             "matched",
+            "--record-diagnostics",
             *common,
             "--train",
             str(split / "train.jsonl"),
@@ -172,11 +173,14 @@ def test_cli_round_trip(tmp_path, monkeypatch, capsys, model, tokenizer):
         ],
     )
     train.main()
-    from kpt.protocol import check_pair
+    from kpt.protocol import check_pair, episode_metrics
 
     audit = check_pair(run / "kpt", run / "opsd")
     assert audit["max_new_tokens"] == 3 and audit["opsd"]["responses"] == 4
     assert audit["kpt"]["responses"] == 4
+    assert audit["opsd"]["token_mean_alpha"] == 1
+    assert audit["kpt"]["mean_response_kl"] <= 0.004
+    assert len(episode_metrics(run / "kpt", [1, 2])) == 2
     run = run / "kpt"
     assert (run / "step-1" / "adapter_model.safetensors").exists()
     capsys.readouterr()
@@ -185,6 +189,8 @@ def test_cli_round_trip(tmp_path, monkeypatch, capsys, model, tokenizer):
         "argv",
         [
             "kpt-eval",
+            "--report",
+            str(tmp_path / "eval.json"),
             *common,
             "--task",
             "math",
@@ -197,6 +203,9 @@ def test_cli_round_trip(tmp_path, monkeypatch, capsys, model, tokenizer):
         ],
     )
     evaluate.main()
+    saved = json.loads((tmp_path / "eval.json").read_text())
+    assert saved["correct"] == [False] and saved["method"] == "kpt"
+    assert len(saved["checkpoint"]) == 64
     report = json.loads(capsys.readouterr().out)
     assert report["questions"] == 1
     assert report["protocol"] == {

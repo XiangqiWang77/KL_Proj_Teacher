@@ -2,6 +2,7 @@
 
 import argparse
 import gc
+import hashlib
 import importlib
 import json
 from pathlib import Path
@@ -15,6 +16,7 @@ from .audit import mean_sem, paired_margins, sequence_score
 from .data import problem, rows
 from .model import SAMPLING, generate, load_model, model_arguments, prompt_ids, score
 from .prompts import MATH_BUDGET, math_messages
+from .protocol import digest
 from .sat import sat_messages, verify_sat
 
 
@@ -55,6 +57,15 @@ def final_text(tokenizer, ids: torch.Tensor) -> str:
     return tokenizer.decode(ids, skip_special_tokens=True).strip()
 
 
+def checkpoint_hash(path: Path) -> str:
+    checksum = hashlib.sha256()
+    for filename in ("adapter_config.json", "adapter_model.safetensors"):
+        with (path / filename).open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                checksum.update(chunk)
+    return checksum.hexdigest()
+
+
 def _verifier(spec: str):
     module, name = spec.split(":", 1)
     return getattr(importlib.import_module(module), name)
@@ -72,6 +83,7 @@ def evaluate(
     decoding: str | None = None,
     samples: int = 1,
     verifier=None,
+    decisions: list | None = None,
 ) -> dict:
     model.eval()
     if task == "preference":
@@ -109,6 +121,8 @@ def evaluate(
             else:
                 valid = bool(answer) and verifier(row, answer)
             passed |= bool(valid)
+        if decisions is not None:
+            decisions.append((digest([problem(row), str(row["answer"])]), passed))
         solved += int(passed)
         n += 1
     if not n:
@@ -154,7 +168,29 @@ def main() -> None:
     parser.add_argument(
         "--verifier", help="Trusted benchmark wrapper module:function(row, completion)"
     )
+    parser.add_argument(
+        "--report", type=Path, help="Write paired math decisions and settings for kpt-compare"
+    )
     args = parser.parse_args()
+    manifest = None
+    if args.report:
+        if args.task != "math" or args.samples != 1 or not args.adapter:
+            parser.error("--report requires a trained adapter and math Acc@1")
+        if args.report.exists():
+            parser.error("Choose a new report path")
+        cfg = json.loads((args.adapter.parent / "config.json").read_text())
+        if cfg["model"] != args.model or cfg["revision"] != args.revision:
+            parser.error("Use the same model and revision as training")
+        method = cfg.pop("method")
+        training_seed = cfg.pop("seed")
+        manifest = {
+            "method": method,
+            "training_seed": training_seed,
+            "train_protocol": digest(cfg),
+            "step": args.adapter.name,
+            "backbone": digest([args.model, args.revision, args.dtype]),
+            "checkpoint": checkpoint_hash(args.adapter),
+        }
     if args.task in {"logic", "code"} and not args.verifier:
         parser.error("Supply the benchmark-specific --verifier")
     if args.task != "math" and args.samples != 1:
@@ -187,6 +223,7 @@ def main() -> None:
     model, tokenizer = load_model(args)
     if args.adapter:
         model = PeftModel.from_pretrained(model, args.adapter, is_trainable=False)
+    decisions = [] if args.report else None
     result = evaluate(
         model,
         tokenizer,
@@ -197,7 +234,19 @@ def main() -> None:
         decoding=args.decoding,
         budget=args.max_new_tokens,
         verifier=verify,
+        decisions=decisions,
     )
+    if args.report:
+        with args.report.open("x") as out:
+            json.dump(
+                {
+                    **manifest,
+                    **result,
+                    "query_hashes": [h for h, _ in decisions],
+                    "correct": [correct for _, correct in decisions],
+                },
+                out,
+            )
     print(json.dumps(result))
 
 

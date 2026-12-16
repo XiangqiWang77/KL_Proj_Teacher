@@ -36,7 +36,7 @@ OPSD uses the same loss with $\alpha=1$. The optimizer steps once per batch.
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[math,sat,test]'
+python -m pip install -e '.[math,sat,stats,test]'
 HF_HUB_OFFLINE=1 python -m pytest -q
 ```
 
@@ -115,6 +115,25 @@ episodes 16, 32 and 48 according to the actual episode schedule. The final adapt
 is always saved. For coefficient controls use `--method tokenwise`, `--method fixed
 --alpha A` or `--method linear --alpha A --alpha-end B` with calibrated values.
 
+### Training dynamics
+
+`kpt-check-pair` reports token-weighted mean alpha and the response mean of achieved
+KL before loss clipping. To inspect episode lengths, supply `--episode-ends` with a
+JSON array of the actual cumulative optimizer step indices. Its last value must be
+the run length. This avoids inferring individual episode boundaries from an average.
+
+For optional diagnostics, add `--record-diagnostics` to both training runs. This
+saves student completions locally. The entropy proxy is the mean negative log
+probability of realized tokens under the unfiltered student. To compute verifier
+reward afterwards, supply a separate JSONL with training `problem` and `answer`
+fields. Answers never enter the optimization loop. The checker outputs individual
+episode means and trailing eight-episode means starting at the eighth episode.
+
+```bash
+kpt-check-pair runs/pair/kpt runs/pair/opsd --episode-ends data/ends.json \
+  --answers data/train_answers.jsonl
+```
+
 ## Evaluation protocols
 
 ```bash
@@ -140,6 +159,24 @@ Omit `--adapter` for the base model. Evaluation prints JSON to standard output.
   `--verifier package.module:function`. Supply the task's `messages` or `prompt` and a
   trusted wrapper accepting `(row, completion)`. Return false for malformed responses.
   Use the external formal checker or isolated code execution harness.
+
+### Paired accuracy and seed audits
+
+Evaluate both adapters on the same ordered math JSONL with `--report` pointing to
+a fresh local path for each. Reports retain the query and label hashes, per-query
+decisions, adapter checksum, optimizer step and decoding protocol. Use a single
+combined file for question-weighted aggregate comparisons.
+
+```bash
+kpt-compare --axis single --kpt runs/kpt.json --opsd runs/opsd.json
+```
+
+The single-pair command uses discordant questions for the exact two-sided McNemar
+test. For repeated runs supply the files for each method in corresponding seed order.
+`--axis training` varies training seeds at fixed decoding. `--axis decoding` varies
+sampling seeds at fixed checkpoints. Both compute sample standard deviations and a
+two-sided Welch test. For three repeats pass three paths after each method flag.
+A mismatch in question order, scoring protocol or matched seeds stops the comparison.
 
 ## Fixed-prefix audits
 
